@@ -1,0 +1,7 @@
+WristPage / 腕上翻页  1.0.0
+Standalone experimental Android client, not affiliated with Amazon or Xiaomi.
+BLE support derived from Open-Kindle-Click-Android v0.1.1 by zuyan9
+(https://github.com/zuyan9/Open-Kindle-Click-Android) and
+BLE-HID-Peripheral-for-Android by kshoji. Apache License 2.0, see LICENSE.txt.
+Modifications: independent user interface, media controls, on-screen diagnostics,
+black-screen reading mode. Only the required BLE classes are included.
