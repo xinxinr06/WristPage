@@ -1,0 +1,12 @@
+*.p12
+*.keystore
+*.jks
+*.pem
+pass.txt
+*.apk
+out/
+*.jar
+android-15/
+android-35/
+Test.java
+*.class
