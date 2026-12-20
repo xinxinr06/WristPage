@@ -1,35 +1,31 @@
-from pathlib import Path
-src=Path('app/src/ink/wrist/page/ReaderActivity.java').read_text()
-m=src[src.index('    private void center('):src.index('    private void stopQuiet(')]
-t=src[src.index('    private void turn('):src.index('    @Override public boolean dispatchKeyEvent')]
-cb=src[src.index('            @Override public void onSkipToPrevious'):src.index('            @Override public void onStop()')].replace('@Override','')
-Path("Test.java").write_text("""
-public class Test {
- static class SystemClock {static long time=500; static long elapsedRealtime(){return time;}}
- class Box {void setText(String s){}}
- class Fake {int f,b;void pagePrevious(){b++;}void pageNext(){f++;}}
- Object current; int centerCount; boolean centerForward; long centerReadyAt; int nextCount,backCount; String lastSource=""; boolean lastForward,paused; long lastTime;
- Fake remote; Object media; Box stats=new Box(),eventText=new Box(),hint=new Box();
- boolean ready(){return true;}
- void pause(boolean x){paused=x;} void playback(){}
-"""+m+t+cb+"""
- public static void main(String[] args) {
- Test app=new Test();app.onSkipToNext();assert app.nextCount==0;
- app.media=app.current=new Object();app.onSkipToNext();app.onSkipToPrevious();
- assert app.nextCount==1&&app.backCount==1;
- app.remote=app.new Fake();app.onSkipToNext();app.onSkipToNext();assert app.remote.f==1;
- SystemClock.time+=500;app.onSkipToNext();app.onSkipToPrevious();
- assert app.remote.f==2&&app.remote.b==1;
- app.turn(true,"屏幕");assert app.nextCount==3&&app.backCount==2;
- app.centerForward=true;
- app.onPause();assert !app.paused && app.remote.f==4 && app.centerCount==1;
- SystemClock.time+=100; app.onPlay();assert app.remote.f==4;
- SystemClock.time+=200;app.onPause();assert app.remote.f==5 && app.centerCount==2;
- SystemClock.time+=600;app.onPlay();assert app.remote.f==6 && app.centerCount==3;
- app.onSkipToPrevious();assert app.remote.b==2;
- app.centerForward=false;app.onPause();assert app.paused && app.remote.f==6;
- app.onPlay();assert !app.paused && app.centerCount==3;
- app.centerForward=true;app.media=null;SystemClock.time+=800;app.onPause();assert app.remote.f==6;
- System.out.println("PASS: middle button, repeats, previous/next, legacy toggle, inactive session");
- }
-}""")
+"""Offline JVM checks. Tests never install an APK and never use the phone or radio."""
+import pathlib,subprocess,tempfile,xml.etree.ElementTree as ET
+root=pathlib.Path(__file__).parent.resolve()
+java=root/'app/src/ink/wrist/page'
+manifest=ET.parse(root/'app/AndroidManifest.xml').getroot()
+attr='{http://schemas.android.com/apk/res/android}'
+assert manifest.attrib['package']=='ink.wrist.page.lab'
+svc=manifest.find('application/service')
+assert svc.attrib[attr+'exported']=='false' and svc.attrib[attr+'foregroundServiceType']=='connectedDevice'
+perms={p.attrib[attr+'name'].split('.')[-1] for p in manifest.findall('uses-permission')}
+assert {'FOREGROUND_SERVICE','FOREGROUND_SERVICE_CONNECTED_DEVICE','BLUETOOTH_ADVERTISE','BLUETOOTH_CONNECT','POST_NOTIFICATIONS','WAKE_LOCK'}<=perms
+assert 'INTERNET' not in perms
+activity=(java/'ReaderActivity.java').read_text()
+stop=activity.split('void onStop(){',1)[1].split('super.onStop()',1)[0]
+assert 'unbindService' in stop and '.detach(' in stop and '.end(' not in stop and 'stopService(' not in stop
+s=(java/'ReaderService.java').read_text()
+assert 'PendingIntent.getService' in s and '.setAction(STOP)' in s
+assert 'return START_NOT_STICKY' in s
+with tempfile.TemporaryDirectory() as td:
+    dest=pathlib.Path(td)
+    # Same service and relay methods, with framework classes replaced with test-only fakes.
+    s='\n'.join(line for line in s.splitlines() if not line.startswith('import ') or line.startswith('import java.'))
+    (dest/'ReaderService.java').write_text(s.replace('android.R.drawable.ic_menu_close_clear_cancel','0'))
+    subprocess.run(['java','-jar',str(root/'ecj.jar'),'-proc:none','-nowarn','-1.8','-encoding','UTF-8','-d',td,
+        str(dest/'ReaderService.java'),str(java/'Relay.java'),str(root/'tests/Fakes.java'),str(root/'tests/ServiceTest.java')],check=True)
+    subprocess.run(['java','-ea','-cp',td,'ink.wrist.page.ServiceTest'],check=True)
+# Compile the production callback-driven writer directly (no Android or mock writer logic).
+with tempfile.TemporaryDirectory() as td:
+    subprocess.run(['java','-jar',str(root/'ecj.jar'),'-proc:none','-nowarn','-1.8','-d',td,
+        str(root/'app/src/jp/kshoji/blehid/ReportPipe.java'),str(root/'tests/PipeTest.java')],check=True)
+    subprocess.run(['java','-ea','-cp',td,'jp.kshoji.blehid.PipeTest'],check=True)

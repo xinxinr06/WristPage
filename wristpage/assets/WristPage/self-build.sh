@@ -9,7 +9,7 @@ cache="${WRIST_CACHE:-$HOME/.cache/wristpage}"
 mkdir -p "$cache"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp -R app check.py build.sh "$work/"
+cp -R app tests check.py build.sh "$work/"
 fetch(){
  local dest="$cache/$1"
  if [[ ! -f "$dest" ]]; then
@@ -29,12 +29,10 @@ unzip -q "$cache/build-tools_r35_linux.zip"
 unzip -q "$cache/platform-35_r02.zip"
 cp "$cache/ecj.jar" .
 python3 check.py
-java -jar ecj.jar -proc:none -nowarn -1.8 Test.java
-java -ea Test
 openssl rand -hex 24 > pass.txt
-keytool -genkeypair -storetype PKCS12 -alias wristpage -keystore key.p12 -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=WristPage Personal Test' -storepass:file pass.txt
+keytool -genkeypair -storetype PKCS12 -alias wristpage -keystore key.p12 -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=WristPage Lab Personal Test' -storepass:file pass.txt
 bash build.sh
-android-15/zipalign -c 4 out/WristPage-1.0.0.apk
-dest="$target/WristPage-1.0.0-$(date -u +%Y%m%dT%H%M%SZ).apk"
-cp out/WristPage-1.0.0.apk "$dest"
+android-15/zipalign -c 4 out/WristPage-Lab-0.3.1.apk
+dest="$target/WristPage-Lab-0.3.1-$(date -u +%Y%m%dT%H%M%SZ).apk"
+cp out/WristPage-Lab-0.3.1.apk "$dest"
 sha256sum "$dest"

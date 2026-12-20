@@ -1,4 +1,4 @@
 interface:
   display_name: "WristPage 腕上翻页"
-  short_description: "从随附源码生成安卓翻页工具，逐步测试手环音乐键与 Kindle 连接"
-  default_prompt: "请用 $wristpage 生成自用 APK，带我一步一步测试手环翻页。"
+  short_description: "用随附安卓源码构建翻页工具，逐步测试手环控制、锁屏翻页与 Kindle 蓝牙重连"
+  default_prompt: "请用 $wristpage 生成自用 APK，带我逐步验证手环控制和锁屏翻页。"

@@ -1,7 +1,11 @@
-WristPage / 腕上翻页  1.0.0
+Wrist Page / 腕上翻页  0.3.1 Lab
 Standalone experimental Android client, not affiliated with Amazon or Xiaomi.
 BLE support derived from Open-Kindle-Click-Android v0.1.1 by zuyan9
 (https://github.com/zuyan9/Open-Kindle-Click-Android) and
 BLE-HID-Peripheral-for-Android by kshoji. Apache License 2.0, see LICENSE.txt.
 Modifications: independent user interface, media controls, on-screen diagnostics,
 black-screen reading mode. Only the required BLE classes are included.
+Lab changes: background relay, timed input reports, local event history, service lifecycle.
+0.3.0 changes: peer-specific reconnect handling, serialized notification callbacks,
+stale input filtering, no page replay, remembered quiet mode, local status and tests.
+0.3.1 starts screen-off recovery immediately and records elapsed time locally.

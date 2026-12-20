@@ -1,3 +1,4 @@
+// WristPage Lab: on-demand input queue, shutdown guards and failure callbacks.
 // Wrist Page modification: AndroidX nullability annotations removed for standalone compilation.
 package jp.kshoji.blehid;
 
@@ -33,13 +34,11 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Queue;
+
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ConcurrentLinkedQueue;
+
 
 import jp.kshoji.blehid.util.BleUuidUtils;
 
@@ -198,21 +197,20 @@ public abstract class HidPeripheral {
     protected void addAdvertiseData( final Builder advertiseData) {
     }
 
-    /**
-     * Called on the main thread after a Central enables input report notifications, which a HID host does once
-     * it has set this device up
-     */
-    protected void onInputReportSubscribed() {
+    // Lab 0.3. All writes (including battery) share one main-thread pipe.
+    private final ReportPipe pipe;
+    private BluetoothDevice selected;
+    public interface Sent { void done(boolean ok,String detail); }
+    private Sent sent;
+    public final void setResultCallback(Sent cb){sent=cb;}
+    public final void selectHost(BluetoothDevice d){
+        if(selected==null?d==null:selected.equals(d))return;
+        pipe.clear();selected=d;
     }
-
-    /**
-     * HID Input Report
-     */
-    private final Queue<byte[]> inputReportQueue = new ConcurrentLinkedQueue<>();
-    protected final void addInputReport(final byte[] inputReport) {
-        if (inputReport != null && inputReport.length > 0) {
-            inputReportQueue.offer(inputReport);
-        }
+    public final boolean busy(){return pipe.busy();}
+    public final boolean blocked(){return pipe.blocked();}
+    protected final boolean sendTap(byte[] key){
+        return !closed && selected!=null && pipe.tap(key);
     }
 
     /**
@@ -240,9 +238,16 @@ public abstract class HidPeripheral {
     private BluetoothGattCharacteristic inputReportCharacteristic;
     private BluetoothGattCharacteristic batteryLevelCharacteristic;
     private volatile int batteryLevel = 100;
-    private final Timer dataSendTimer;
-    
-    private BluetoothGattServer gattServer;
+
+    private volatile boolean closed;
+
+    private int startRetries;
+    private volatile Runnable error;
+    public final void setFailureCallback(Runnable callback) { error=callback; }
+    private void fail(){
+        handler.post(()->{ Runnable cb=error; if(!closed && cb!=null)cb.run(); });
+    }
+    private volatile BluetoothGattServer gattServer;
     private final Map<String, BluetoothDevice> bluetoothDevicesMap = new HashMap<>();
 
     /**
@@ -258,7 +263,7 @@ public abstract class HidPeripheral {
     
     private BluetoothGattService gattServiceBeingAdded;
     private volatile boolean gattServicesReady;
-    private boolean advertisingRequested;
+    private volatile boolean advertisingRequested;
     private boolean useReducedAdvertiseData;
 
     /**
@@ -285,7 +290,7 @@ public abstract class HidPeripheral {
     }
 
     
-    private ConnectionStateCallback connectionStateCallback;
+    private volatile ConnectionStateCallback connectionStateCallback;
 
     /**
      * Sets a callback invoked when a Central connects or disconnects.
@@ -312,7 +317,8 @@ public abstract class HidPeripheral {
     }
 
     
-    private SubscriptionCallback subscriptionCallback;
+    private volatile SubscriptionCallback subscriptionCallback,unsubscribed;
+    public final void setUnsubscribeCallback(SubscriptionCallback cb){unsubscribed=cb;}
 
     /**
      * Sets a callback invoked when a Central enables notifications.
@@ -384,8 +390,20 @@ public abstract class HidPeripheral {
      * @throws UnsupportedOperationException if starting Bluetooth LE Peripheral failed
      */
     protected HidPeripheral(final Context context, final boolean needInputReport, final boolean needOutputReport, final boolean needFeatureReport, final int dataSendingRate) throws UnsupportedOperationException {
+
         applicationContext = context.getApplicationContext();
         handler = new Handler(applicationContext.getMainLooper());
+        pipe=new ReportPipe(new ReportPipe.Port(){
+            public boolean write(boolean bat,byte[] bytes){
+                return notifyOne(bat?batteryLevelCharacteristic:inputReportCharacteristic,bytes);
+            }
+            public long now(){return SystemClock.elapsedRealtime();}
+            public void later(Runnable r,int ms){handler.postDelayed(r,ms);}
+            public void cancel(Runnable r){handler.removeCallbacks(r);}
+            public void done(boolean ok,String detail){
+                if(!closed&&sent!=null)sent.done(ok,detail);
+            }
+        },dataSendingRate);
 
         final BluetoothManager bluetoothManager = (BluetoothManager) applicationContext.getSystemService(Context.BLUETOOTH_SERVICE);
 
@@ -427,22 +445,6 @@ public abstract class HidPeripheral {
             }
         });
         
-        // send report each dataSendingRate, if data available
-        dataSendTimer = new Timer();
-        dataSendTimer.scheduleAtFixedRate(new TimerTask() {
-            @Override
-            public void run() {
-                final byte[] polled = inputReportQueue.poll();
-                if (polled != null && inputReportCharacteristic != null) {
-                    handler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            notifyCharacteristic(inputReportCharacteristic, polled);
-                        }
-                    });
-                }
-            }
-        }, 0, dataSendingRate);
     }
 
     /**
@@ -457,7 +459,7 @@ public abstract class HidPeripheral {
                     // On a live link connect() only marks it used. Skip it once disconnected: it would start a
                     // 30 s connection attempt instead (onConnectionStateChange cancels one that slipped through).
                     if (gattServer != null && bluetoothDevicesMap.containsKey(device.getAddress())) {
-                        gattServer.connect(device, false);
+                        try{gattServer.connect(device, false);}catch(RuntimeException ignored){}
                     }
                 }
             }
@@ -473,8 +475,8 @@ public abstract class HidPeripheral {
             @Override
             public void run() {
                 if (gattServer != null) {
-                    gattServer.connect(device, false);
-                    gattServer.cancelConnection(device);
+                    try{gattServer.connect(device, false);}catch(RuntimeException ignored){}
+                    try{BluetoothGattServer active=gattServer;if(active!=null)active.cancelConnection(device);}catch(RuntimeException ignored){}
                 }
             }
         });
@@ -490,51 +492,24 @@ public abstract class HidPeripheral {
         Log.d(TAG, "Registered device for notifications: " + device.getAddress());
     }
 
-    /**
-     * Send one notification (e.g. an HID input report) to all registered Centrals.
-     */
-    private void notifyCharacteristic( final BluetoothGattCharacteristic characteristic,  final byte[] report) {
-        if (gattServer == null || characteristic == null) {
-            return;
-        }
-
-        // Keep legacy setter for older stacks / descriptors that read the characteristic value
-        characteristic.setValue(report);
-
-        final Set<BluetoothDevice> devices = getDevices();
-        if (devices.isEmpty()) {
-            Log.w(TAG, "Notification dropped: no registered Centrals");
-            return;
-        }
-
-        for (final BluetoothDevice device : devices) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    // Android 13+: value must be passed explicitly or notifications are empty/ignored
-                    final int status = gattServer.notifyCharacteristicChanged(
-                            device, characteristic, false, report);
-                    if (status != BluetoothStatusCodes.SUCCESS) {
-                        Log.w(TAG, "notifyCharacteristicChanged failed for "
-                                + device.getAddress() + ", status=" + status);
-                    }
-                } else {
-                    final boolean sent = gattServer.notifyCharacteristicChanged(
-                            device, characteristic, false);
-                    if (!sent) {
-                        Log.w(TAG, "notifyCharacteristicChanged failed for " + device.getAddress());
-                    }
-                }
-            } catch (final Throwable e) {
-                Log.w(TAG, "notifyCharacteristicChanged error for " + device.getAddress(), e);
+    private boolean notifyOne(BluetoothGattCharacteristic characteristic,byte[] report){
+        BluetoothDevice d=selected;
+        BluetoothGattServer server=gattServer;
+        if(closed||server==null||characteristic==null||d==null||!isConnected(d.getAddress()))return false;
+        try{
+            characteristic.setValue(report);
+            if(Build.VERSION.SDK_INT>=33){
+                return server.notifyCharacteristicChanged(d,characteristic,false,report)==BluetoothStatusCodes.SUCCESS;
             }
-        }
+            return server.notifyCharacteristicChanged(d,characteristic,false);
+        }catch(RuntimeException e){return false;}
     }
 
     /**
      * Add the next queued GATT service, or mark ready when the queue is empty.
      */
     private void addNextGattService() {
-        if (gattServer == null) {
+        if (closed || gattServer == null) {
             return;
         }
 
@@ -550,7 +525,9 @@ public abstract class HidPeripheral {
             return;
         }
 
-        final boolean accepted = gattServer.addService(service);
+        final boolean accepted;
+        try { accepted = gattServer.addService(service); }
+        catch(RuntimeException e){fail();return;}
         Log.d(TAG, "Adding Service: " + service.getUuid() + ", accepted: " + accepted);
         if (!accepted) {
             gattServiceBeingAdded = null;
@@ -742,6 +719,7 @@ public abstract class HidPeripheral {
         handler.post(new Runnable() {
             @Override
             public void run() {
+                if(closed)return;
                 advertisingRequested = true;
                 useReducedAdvertiseData = false;
                 if (!gattServicesReady) {
@@ -793,47 +771,53 @@ public abstract class HidPeripheral {
 
         Log.d(TAG, "startAdvertising reduced=" + useReducedAdvertiseData
                 + ", advertiseData: " + advertiseData + ", scanResult: " + scanResult);
-        bluetoothLeAdvertiser.startAdvertising(advertiseSettings, advertiseData, scanResult, advertiseCallback);
+        try { bluetoothLeAdvertiser.startAdvertising(advertiseSettings, advertiseData, scanResult, advertiseCallback); }
+        catch(RuntimeException e){fail();}
+    }
+
+    // Lab 0.3: release only the selected host. Keep advertising, bond and
+    // GATT database intact so the HID host can reconnect with the same handles.
+    public final boolean releaseHostLink(BluetoothDevice host) {
+        BluetoothGattServer active=gattServer;
+        if(closed || active==null || host==null || !gattServicesReady)return false;
+        synchronized(bluetoothDevicesMap){
+            if(!host.equals(selected) || !bluetoothDevicesMap.containsValue(host))return false;
+        }
+        try { active.cancelConnection(host);return true; }
+        catch(RuntimeException e){return false;}
     }
 
     /**
      * Stops advertising
      */
     public final void stopAdvertising() {
-        handler.post(new Runnable() {
-            @Override
-            public void run() {
-                advertisingRequested = false;
-                handler.removeCallbacks(batteryNotifier);
-                dataSendTimer.cancel();
-                try {
-                    bluetoothLeAdvertiser.stopAdvertising(advertiseCallback);
-                } catch (final IllegalStateException ignored) {
-                    // BT Adapter is not turned ON
-                }
-                try {
-                    if (gattServer != null) {
-                        final Set<BluetoothDevice> devices = getDevices();
-                        for (final BluetoothDevice device : devices) {
-                            gattServer.cancelConnection(device);
-                        }
-
-                        gattServer.close();
-                        gattServer = null;
-                    }
-                } catch (final IllegalStateException ignored) {
-                    // BT Adapter is not turned ON
-                }
+        // Called on the main looper by ReaderService before any new peripheral starts.
+        if(closed)return;
+        closed=true;
+        error=null;
+        advertisingRequested=false;
+        gattServicesReady=false;
+        handler.removeCallbacksAndMessages(null);
+        pipe.clear();selected=null;sent=null;
+        pendingGattServices.clear();
+        BluetoothGattServer old=gattServer;
+        gattServer=null;
+        try { bluetoothLeAdvertiser.stopAdvertising(advertiseCallback); }
+        catch(RuntimeException ignored){}
+        if(old!=null){
+            for(BluetoothDevice d:getDevices()){
+                try{old.cancelConnection(d);}catch(RuntimeException ignored){}
             }
-        });
+            try{old.close();}catch(RuntimeException ignored){}
+        }
+        synchronized(bluetoothDevicesMap){bluetoothDevicesMap.clear();}
+        synchronized(oldLinks){oldLinks.clear();}
     }
 
-    /**
-     * Callback for BLE advertising
-     */
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override
         public void onStartSuccess(final AdvertiseSettings settingsInEffect) {
+            startRetries=0;
             Log.d(TAG, "Advertising started: " + settingsInEffect);
         }
 
@@ -883,6 +867,7 @@ public abstract class HidPeripheral {
                 return;
             }
 
+            if (startRetries++ >= 3){fail();return;}
             if (errorCode == ADVERTISE_FAILED_TOO_MANY_ADVERTISERS
                     || errorCode == ADVERTISE_FAILED_INTERNAL_ERROR) {
                 handler.postDelayed(new Runnable() {
@@ -893,7 +878,7 @@ public abstract class HidPeripheral {
                         }
                     }
                 }, 500);
-            }
+            }else fail();
         }
     };
 
@@ -915,9 +900,14 @@ public abstract class HidPeripheral {
      */
     private final BluetoothGattServerCallback gattServerCallback = new BluetoothGattServerCallback() {
 
+        @Override public void onNotificationSent(BluetoothDevice d,int status){
+            handler.post(()->{if(!closed&&d.equals(selected))pipe.complete(status);});
+        }
+
         @Override
         public void onConnectionStateChange(final BluetoothDevice device, final int status, final int newState) {
             super.onConnectionStateChange(device, status, newState);
+            if(closed)return;
             Log.d(TAG, "onConnectionStateChange " + device.getAddress() + " status: " + status + ", newState: " + newState);
 
             switch (newState) {
@@ -961,15 +951,16 @@ public abstract class HidPeripheral {
 
                     // The Central reconnects by itself (a HID host keeps a background connection to it)
                     synchronized (bluetoothDevicesMap) {
-                        bluetoothDevicesMap.remove(deviceAddress);
-                        if (gattServer != null) {
+                        boolean removed=bluetoothDevicesMap.remove(deviceAddress)!=null;
+                        if (removed && gattServer != null) {
                             // The link may have dropped just before holdLink() ran: cancel its connection attempt
-                            gattServer.cancelConnection(device);
+                            try{BluetoothGattServer active=gattServer;if(active!=null)active.cancelConnection(device);}catch(RuntimeException ignored){}
                         }
                     }
                     synchronized (oldLinks) {
                         oldLinks.remove(deviceAddress);
                     }
+                    handler.post(()->{if(device.equals(selected))selectHost(null);});
                     notifyConnectionState(device, status, newState);
                     break;
 
@@ -991,6 +982,7 @@ public abstract class HidPeripheral {
                 @Override
                 public void run() {
 
+                    if(closed || gattServer==null)return;
                     final UUID characteristicUuid = characteristic.getUuid();
                     if (BleUuidUtils.matches(CHARACTERISTIC_HID_INFORMATION, characteristicUuid)) {
                         gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, RESPONSE_HID_INFORMATION);
@@ -1048,6 +1040,7 @@ public abstract class HidPeripheral {
             handler.post(new Runnable() {
                 @Override
                 public void run() {
+                    if(closed || gattServer==null)return;
                     if (BleUuidUtils.matches(DESCRIPTOR_REPORT_REFERENCE, descriptor.getUuid())) {
                         final int characteristicProperties = descriptor.getCharacteristic().getProperties();
                         if (characteristicProperties == (BluetoothGattCharacteristic.PROPERTY_READ | BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_NOTIFY)) {
@@ -1097,7 +1090,8 @@ public abstract class HidPeripheral {
             }
 
             if (responseNeeded) {
-                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, EMPTY_BYTES);
+                BluetoothGattServer active=gattServer;
+                if(active!=null)active.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, EMPTY_BYTES);
             }
         }
 
@@ -1106,6 +1100,7 @@ public abstract class HidPeripheral {
             super.onDescriptorWriteRequest(device, requestId, descriptor, preparedWrite, responseNeeded, offset, value);
             Log.d(TAG, "onDescriptorWriteRequest descriptor: " + descriptor.getUuid() + ", value: " + Arrays.toString(value) + ", responseNeeded: " + responseNeeded + ", preparedWrite: " + preparedWrite);
 
+            if(closed)return;
             descriptor.setValue(value);
 
             boolean inputReportSubscribed = false;
@@ -1121,29 +1116,25 @@ public abstract class HidPeripheral {
                     if (callback != null && inputReportSubscribed) {
                         callback.onSubscribed(device);
                     }
+                } else if(value!=null && value.length>=2 && descriptor.getCharacteristic()==inputReportCharacteristic){
+                    SubscriptionCallback cb=unsubscribed;
+                    if(cb!=null)cb.onSubscribed(device);
                 }
             }
 
             if (responseNeeded) {
                 if (gattServer != null) {
-                    gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, EMPTY_BYTES);
+                    BluetoothGattServer active=gattServer;
+                if(active!=null)active.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, EMPTY_BYTES);
                 }
             }
 
-            if (inputReportSubscribed) {
-                // Posted after the write response, so reports sent by the hook follow it
-                handler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        onInputReportSubscribed();
-                    }
-                });
-            }
         }
 
         @Override
         public void onServiceAdded(final int status, final BluetoothGattService service) {
             super.onServiceAdded(status, service);
+            if(closed)return;
             Log.d(TAG, "onServiceAdded status: " + status + ", service: " + service.getUuid());
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -1252,7 +1243,7 @@ public abstract class HidPeripheral {
         @Override
         public void run() {
             if (gattServer != null) { // not stopped
-                notifyCharacteristic(batteryLevelCharacteristic, new byte[]{(byte) batteryLevel});
+                if(selected!=null)pipe.battery((byte)batteryLevel);
                 scheduleBatteryNotification(BATTERY_RENOTIFY_INTERVAL);
             }
         }

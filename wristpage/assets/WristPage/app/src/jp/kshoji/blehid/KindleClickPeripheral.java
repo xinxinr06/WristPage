@@ -5,9 +5,6 @@ package jp.kshoji.blehid;
 import android.bluetooth.le.AdvertiseData;
 import android.content.Context;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
-import android.os.SystemClock;
 
 
 /**
@@ -60,27 +57,6 @@ public final class KindleClickPeripheral extends HidPeripheral {
     private static final byte[] PNP_ID = {0x01, 0x71, 0x01, 0x43, 0x04, 0x00, 0x01};
 
     /**
-     * Consumer usages
-     */
-    private static final int CONSUMER_POWER = 0x30;
-    private static final int CONSUMER_BRIGHTNESS_UP = 0x6F;
-    private static final int CONSUMER_BRIGHTNESS_DOWN = 0x70;
-
-    /**
-     * A woken Kindle ignores input reports until it has set the remote up again, about 2 s after reconnecting.
-     * A page key pressed this shortly before it subscribes is sent again, after a delay: the subscription comes
-     * before the end of that setup (a Paperwhite took a page key 0.5 s after subscribing, but not 0.02 s after).
-     */
-    private static final long PAGE_KEY_RESEND_MS = 3000;
-    private static final long PAGE_KEY_RESEND_DELAY_MS = 1000;
-
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private int keyCode;
-    private int consumer;
-    private int lastPageKey;
-    private long lastPageKeyTime;
-
-    /**
      * Constructor<br />
      * Before constructing the instance, check the Bluetooth availability.
      *
@@ -117,82 +93,11 @@ public final class KindleClickPeripheral extends HidPeripheral {
         advertiseData.addManufacturerData(0x0171, new byte[]{0x04, 0x43});
     }
 
-    /**
-     * Turn to the next page (Page Down)
-     */
-    public void pageNext() {
-        tapPageKey(0x4e);
-    }
-
-    /**
-     * Turn to the previous page (Page Up)
-     */
-    public void pagePrevious() {
-        tapPageKey(0x4b);
-    }
-
-    /**
-     * Press a light key; the Kindle keeps stepping the light until {@link #releaseBrightness()}
-     *
-     * @param up true: brighter, false: dimmer
-     */
-    public void pressBrightness(final boolean up) {
-        consumer = up ? CONSUMER_BRIGHTNESS_UP : CONSUMER_BRIGHTNESS_DOWN;
-        sendReport();
-    }
-
-    /**
-     * Release the light key
-     */
-    public void releaseBrightness() {
-        consumer = 0;
-        sendReport();
-    }
-
-    /**
-     * Put an awake Kindle to sleep: one Power key press, which the Click sends for its sleep gesture.
-     * It also releases a held light key.
-     */
-    public void sleep() {
-        consumer = CONSUMER_POWER;
-        sendReport();
-        consumer = 0;
-        sendReport();
-    }
-
-    @Override
-    protected void onInputReportSubscribed() {
-        if (lastPageKey != 0 && SystemClock.elapsedRealtime() - lastPageKeyTime < PAGE_KEY_RESEND_MS) {
-            final int code = lastPageKey;
-            final long due = SystemClock.elapsedRealtime() + PAGE_KEY_RESEND_DELAY_MS;
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    // Not if the phone slept meanwhile (the delay stops counting): the key would come long after
-                    if (SystemClock.elapsedRealtime() - due < PAGE_KEY_RESEND_DELAY_MS) {
-                        tapKey(code);
-                    }
-                }
-            }, PAGE_KEY_RESEND_DELAY_MS);
-        }
-        lastPageKey = 0;
-    }
-
-    private void tapPageKey(final int code) {
-        lastPageKey = code;
-        lastPageKeyTime = SystemClock.elapsedRealtime();
-        tapKey(code);
-    }
-
-    private void tapKey(final int code) {
-        keyCode = code;
-        sendReport();
-        keyCode = 0;
-        sendReport();
-    }
-
-    private void sendReport() {
-        addInputReport(new byte[]{0, 0, (byte) keyCode, 0, 0, 0, 0, 0, (byte) consumer, (byte) (consumer >> 8)});
+    // Lab 0.3: send only the requested page. Re-subscribing never replays keys.
+    public boolean pageNext(){return tap(0x4e);}
+    public boolean pagePrevious(){return tap(0x4b);}
+    private boolean tap(int code){
+        return sendTap(new byte[]{0,0,(byte)code,0,0,0,0,0,0,0});
     }
 
     @Override
